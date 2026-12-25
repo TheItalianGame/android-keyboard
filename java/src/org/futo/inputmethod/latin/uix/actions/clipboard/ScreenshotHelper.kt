@@ -172,7 +172,9 @@ class ScreenshotHelper(
             pathKey
         )
 
-        val selection = "$pathKey LIKE '%/Screenshots/%' AND ${MediaStore.Images.Media._ID} > ?"
+        // MediaStore relative paths can start at Screenshots/ or nest it under another folder.
+        val selection = "($pathKey LIKE 'Screenshots/%' OR $pathKey LIKE '%/Screenshots/%')" +
+            " AND ${MediaStore.Images.Media._ID} > ?"
 
         try {
             val uri = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
