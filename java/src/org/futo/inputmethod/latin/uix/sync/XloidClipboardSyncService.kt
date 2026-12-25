@@ -79,7 +79,7 @@ class XloidClipboardSyncService : Service() {
 
     private fun buildNotification() =
         NotificationCompat.Builder(this, ChannelId)
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setSmallIcon(R.drawable.ic_xloidflare_notification)
             .setContentTitle(getString(R.string.clipboard_sync_notification_title))
             .setContentText(getString(R.string.clipboard_sync_notification_body))
             .setOngoing(true)

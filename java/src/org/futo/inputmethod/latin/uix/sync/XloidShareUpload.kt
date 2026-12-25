@@ -309,7 +309,7 @@ internal class XloidShareUpload private constructor(
     )
 
     private fun builder(text: String) = NotificationCompat.Builder(context, ChannelId)
-        .setSmallIcon(R.drawable.ic_launcher_foreground)
+        .setSmallIcon(R.drawable.ic_xloidflare_notification)
         .setContentTitle(fileName)
         .setContentText(text)
         .setSilent(true)
