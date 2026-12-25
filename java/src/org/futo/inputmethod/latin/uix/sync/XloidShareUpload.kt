@@ -32,19 +32,14 @@ import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.min
 
-/**
- * One shared file on its way to the relay. It does not belong to the share screen, so closing
- * that screen leaves the upload running; progress then shows in a notification.
- */
+/** One shared file on its way to the relay, with its progress in a notification. */
 internal class XloidShareUpload private constructor(
     private val context: Context,
-    private val input: InputStream,
-    val fileName: String,
-    private val mime: String,
-    private val size: Long?
+    private val uri: Uri
 ) {
     sealed interface State {
         /** [total] is null while it is unknown; [finishing] means every byte has been sent. */
@@ -54,13 +49,16 @@ internal class XloidShareUpload private constructor(
         data class Failed(val message: String) : State
     }
 
-    private val mutableState = MutableStateFlow<State>(State.Running(0L, size))
+    private val mutableState = MutableStateFlow<State>(State.Running(0L, null))
     val state: StateFlow<State> get() = mutableState
 
     private val notificationId = NextNotificationId.getAndIncrement()
     private val notifications =
         context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
     private var lastNotifiedAt = 0L
+    private var fileName = "shared-file"
+    private var mime = "application/octet-stream"
+    private var size: Long? = null
 
     @Volatile private var cancelled = false
     @Volatile private var connection: HttpURLConnection? = null
@@ -83,7 +81,8 @@ internal class XloidShareUpload private constructor(
             wakeLock.acquire(WakeLockMs)
             val result = try {
                 createChannel()
-                val link = input.use { upload(it) }
+                notifyProgress("Preparing…", 0, indeterminate = true)
+                val link = openFile().use { upload(it) }
                 withContext(Dispatchers.Main) { copyLink(link) }
                 State.Done
             } catch (e: Exception) {
@@ -101,7 +100,7 @@ internal class XloidShareUpload private constructor(
     }
 
     private fun finish(result: State) {
-        notifications.cancel(notificationId)
+        Active.remove(notificationId)
         mutableState.value = result
         val message = when (result) {
             State.Done -> "Link copied and sent"
@@ -109,9 +108,37 @@ internal class XloidShareUpload private constructor(
             is State.Failed -> "Share failed: ${result.message}"
             is State.Running -> return
         }
+        if (result == State.Cancelled) {
+            notifications.cancel(notificationId)
+        } else {
+            // Success clears itself; a failure stays until it is dismissed.
+            show(
+                builder(message)
+                    .setAutoCancel(true)
+                    .setTimeoutAfter(if (result == State.Done) DoneNoticeMs else 0L)
+            )
+        }
         CoroutineScope(Dispatchers.Main).launch {
             Toast.makeText(context, message, Toast.LENGTH_LONG).show()
         }
+    }
+
+    private fun openFile(): InputStream {
+        val resolver = context.contentResolver
+        mime = resolver.getType(uri) ?: mime
+        var name: String? = null
+        resolver.query(uri, null, null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (nameIndex >= 0) name = cursor.getString(nameIndex)
+                val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (sizeIndex >= 0) size = cursor.getLong(sizeIndex).takeIf { it > 0L }
+            }
+        }
+        fileName = name?.takeIf { it.isNotBlank() }
+            ?: uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
+            ?: fileName
+        return resolver.openInputStream(uri) ?: throw IllegalArgumentException("could not open file")
     }
 
     private suspend fun upload(source: InputStream): String {
@@ -123,7 +150,7 @@ internal class XloidShareUpload private constructor(
         shareUrl = "$base/$pairId/share"
         relayToken = context.getSettingBlocking(XloidClipboardSyncRelayToken)
 
-        if (size != null) return uploadInParts(source, size)
+        size?.let { return uploadInParts(source, it) }
 
         // The app that shared the file did not say how large it is, so measure a copy.
         val temp = File.createTempFile("xloid-share-", ".tmp", context.cacheDir)
@@ -271,19 +298,26 @@ internal class XloidShareUpload private constructor(
         val now = System.currentTimeMillis()
         if (!finishing && now - lastNotifiedAt < NotifyEveryMs) return
         lastNotifiedAt = now
+        notifyProgress(progressText(sent, total, finishing), percent(sent, total), finishing)
+    }
+
+    private fun notifyProgress(text: String, percent: Int, indeterminate: Boolean) = show(
+        builder(text)
+            .setProgress(100, percent, indeterminate)
+            .setOngoing(true)
+            .addAction(0, "Cancel", XloidClipboardSyncService.cancelShareIntent(context, notificationId))
+    )
+
+    private fun builder(text: String) = NotificationCompat.Builder(context, ChannelId)
+        .setSmallIcon(R.drawable.ic_launcher_foreground)
+        .setContentTitle(fileName)
+        .setContentText(text)
+        .setSilent(true)
+        .setOnlyAlertOnce(true)
+
+    private fun show(notification: NotificationCompat.Builder) {
         try {
-            notifications.notify(
-                notificationId,
-                NotificationCompat.Builder(context, ChannelId)
-                    .setSmallIcon(R.drawable.ic_launcher_foreground)
-                    .setContentTitle(fileName)
-                    .setContentText(progressText(sent, total, finishing))
-                    .setProgress(100, percent(sent, total), finishing)
-                    .setOngoing(true)
-                    .setSilent(true)
-                    .setOnlyAlertOnce(true)
-                    .build()
-            )
+            notifications.notify(notificationId, notification.build())
         } catch (e: RuntimeException) {
             Log.w(Tag, "Could not show upload progress", e)
         }
@@ -310,34 +344,20 @@ internal class XloidShareUpload private constructor(
         private const val BufferBytes = 64 * 1024
         private const val PartAttempts = 4
         private const val NotifyEveryMs = 700L
+        private const val DoneNoticeMs = 10_000L
+        private val Active = ConcurrentHashMap<Int, XloidShareUpload>()
         private const val WakeLockMs = 2L * 60L * 60L * 1000L
         private val NextNotificationId = AtomicInteger(48200)
         private val UploadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-        /**
-         * Opens the file before returning: permission to read it ends when the share screen
-         * closes, but a stream that is already open keeps working. Call off the main thread.
-         */
-        fun begin(context: Context, uri: Uri): XloidShareUpload {
-            val app = context.applicationContext
-            val resolver = context.contentResolver
-            var name: String? = null
-            var size: Long? = null
-            resolver.query(uri, null, null, null, null)?.use { cursor ->
-                if (cursor.moveToFirst()) {
-                    val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (nameIndex >= 0) name = cursor.getString(nameIndex)
-                    val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
-                    if (sizeIndex >= 0) size = cursor.getLong(sizeIndex).takeIf { it > 0L }
-                }
+        fun begin(context: Context, uri: Uri): XloidShareUpload =
+            XloidShareUpload(context.applicationContext, uri).also {
+                Active[it.notificationId] = it
+                it.start()
             }
-            val input = resolver.openInputStream(uri)
-                ?: throw IllegalArgumentException("could not open file")
-            val fileName = name?.takeIf { it.isNotBlank() }
-                ?: uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
-                ?: "shared-file"
-            val mime = resolver.getType(uri) ?: "application/octet-stream"
-            return XloidShareUpload(app, input, fileName, mime, size).also { it.start() }
+
+        fun cancel(uploadId: Int) {
+            Active[uploadId]?.cancel()
         }
 
         fun percent(sent: Long, total: Long?): Int =

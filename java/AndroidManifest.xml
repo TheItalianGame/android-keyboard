@@ -140,8 +140,7 @@
         <activity
             android:name=".uix.sync.XloidShareActivity"
             android:label="@string/clipboard_sync_share_target"
-            android:theme="@android:style/Theme.DeviceDefault.Dialog.NoActionBar"
-            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|uiMode|density"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
             android:excludeFromRecents="true"
             android:exported="true">
             <intent-filter>
