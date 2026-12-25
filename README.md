@@ -32,12 +32,6 @@ Recognized field types include:
 - state or province
 - ZIP or postal code
 
-If you want to help translate the app, please do so via our Pontoon instance: https://i18n-keyboard.futo.org/
-
-Due to custom license, pull requests to this repository require signing a [CLA](https://cla.futo.org/) which you can do after opening a PR. Contributions to the [layouts repo](https://github.com/futo-org/futo-keyboard-layouts) don't require CLA as they're Apache-2.0
-
-Please do not submit AI-generated pull requests, as these tend to make the codebase more difficult to understand. Pull requests made with clear heavy use of AI may be closed without comment. Please also avoid using AI to write issues, and try to explain it in your own words instead.
-
 The classifier uses Android `EditorInfo` metadata such as field name, hint text, label, input type, private IME options, and extras keys. Suggestions are ranked by exact field identity first, then by app/session context and usage.
 
 Autofill is intentionally blocked for sensitive or unsuitable fields:
@@ -125,7 +119,17 @@ FUTO Keyboard website:
 https://keyboard.futo.org/
 ```
 
-For upstream contributions, follow the FUTO CLA and contribution rules from the original project.
+### Nightly builds
+
+FUTO publishes a [nightly APK](https://dl.keyboard.futo.org/nightly.apk) from upstream `master`. It excludes this fork's custom features. After installing it, tap **Check for updates manually** in case the download was cached. See the [nightly build guide](https://docs.keyboard.futo.tech/improvements/nightly) for details.
+
+### Issue tracking and contributing
+
+Report upstream issues on [FUTO's GitHub repository](https://github.com/futo-org/android-keyboard/issues). FUTO asks contributors to write issues in their own words and avoid AI-generated pull requests.
+
+Upstream keyboard pull requests require a [CLA](https://cla.futo.org/), which you can sign after opening a PR. The Apache-2.0 [layouts repository](https://github.com/futo-org/futo-keyboard-layouts) does not require a CLA. Contribute translations through [Pontoon](https://i18n-keyboard.futo.org/).
+
+### Building upstream
 
 Standard upstream builds can also be run with:
 
@@ -146,3 +150,7 @@ SHA1: 5D:15:B3:6E:C9:6A:96:28:41:09:DD:62:93:0D:9C:39:9F:5F:06:43
 SHA-256: 74:3F:AD:58:64:AB:C4:26:50:0B:2D:C2:C4:7C:8A:D3:24:CB:CD:16:03:3F:80:16:99:48:41:35:63:74:F9:95
 
 ```
+
+## Maven repository
+
+Gradle downloads FUTO's customized libraries from its Maven repository. The [Forgejo package list](https://code.futo.org/keyboard/-/packages) links to their source code.

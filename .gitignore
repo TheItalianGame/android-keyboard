@@ -1,6 +1,7 @@
 # Gradle
 .externalNativeBuild/
 .gradle/
+.kotlin/
 .idea/
 LatinIME.iml
 build/
@@ -11,6 +12,11 @@ key.jks
 java/res/raw/mozc.data
 .cxx
 java/src/org/futo/inputmethod/keyboard/internal/KeyboardTextsTable.java
+
+atl/
+
+# Previous checkouts may still have the old libraries submodule.
+/libs/
 
 # Local Termux build/download artifacts
 .android-sdk/

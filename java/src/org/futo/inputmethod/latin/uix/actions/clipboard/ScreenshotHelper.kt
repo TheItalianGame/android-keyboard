@@ -215,6 +215,13 @@ class ScreenshotHelper(
             // MediaStore can lose its external volume while storage is unavailable.
             Log.w(TAG, "Screenshot storage is unavailable; skipping scan", e)
         }catch(e: Exception) {
+            if (e.message?.let {
+                it.contains("volume", ignoreCase = true)
+                    && it.contains("not found", ignoreCase = true)
+            } == true) {
+                return@withContext null
+            }
+
             throwIfDebug(e)
         }
     }

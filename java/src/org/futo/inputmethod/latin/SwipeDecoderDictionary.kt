@@ -25,8 +25,8 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 private const val ENCODER_ASSET = "futo-swipe/honorable_sturgeon/model_fp32.pte"
-private const val ENGLISH_LM_ASSET = "futo-swipe/hungry_jellyfish/context_lm.pte"
-private const val ENGLISH_LM_VOCAB_ASSET = "futo-swipe/hungry_jellyfish/vocab.txt"
+private const val ENGLISH_LM_ASSET = "futo-swipe/chosen_planarian/context_lm.pte"
+private const val ENGLISH_LM_VOCAB_ASSET = "futo-swipe/chosen_planarian/vocab.txt"
 private const val ENGLISH_DECODER_ASSET = "futo-swipe/magic_macaw/model_fp32.pte"
 private const val SCORING_ASSET = "futo-swipe/scoring.json"
 
@@ -334,6 +334,7 @@ class SwipeDecoderDictionary(val context: Context, val locale: Locale) : Diction
             encoderPath = swipeModelPath,
             beamWidth = BeamValues.highestBeam,
             useExpansion = false, // ITrie contains expanded entries already
+            scoringPath = getFilePath(context, SCORING_ASSET)
         )
 
         this.decoder = decoder
@@ -383,7 +384,7 @@ class SwipeDecoderDictionary(val context: Context, val locale: Locale) : Diction
         throw UnsupportedOperationException("Use the non-dictionary method instead")
     }
 
-    val whitespaceRegex = Regex("\\W+")
+    val whitespaceRegex = Regex("[^\\w']+")
     fun getSuggestions(
         composedData: ComposedData,
         ngramContext: NgramContext?,
@@ -521,6 +522,7 @@ class SwipeDecoderDictionary(val context: Context, val locale: Locale) : Diction
         if(useHighBeam) appliedScoring.value = decoder.scoring
 
         if(BuildConfig.DEBUG || System.currentTimeMillis() < debugLogUntil) {
+            Log.d("SwipeDecoderDictionary", "Beam width: ${beamWidth} (multiswipe=$isMultiSwipe useHighBeam=$useHighBeam)")
             Log.d("SwipeDecoderDictionary", "Timing: ${decoder.lastTiming()}")
             Log.d("SwipeDecoderDictionary", "Left = $left")
             Log.d("SwipeDecoderDictionary", "Right = $right")
