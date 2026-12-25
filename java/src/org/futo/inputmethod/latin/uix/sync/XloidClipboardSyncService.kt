@@ -17,9 +17,11 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import org.futo.inputmethod.latin.R
-import org.futo.inputmethod.latin.uix.setSettingBlocking
+import org.futo.inputmethod.latin.uix.setSetting
 import org.futo.inputmethod.latin.uix.settings.SettingsActivity
+import java.io.IOException
 
 class XloidClipboardSyncService : Service() {
     private var scope: CoroutineScope? = null
@@ -40,7 +42,13 @@ class XloidClipboardSyncService : Service() {
 
         val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         scope = serviceScope
-        applicationContext.setSettingBlocking(XloidClipboardSyncEnabled.key, true)
+        serviceScope.launch(Dispatchers.IO) {
+            try {
+                applicationContext.setSetting(XloidClipboardSyncEnabled, true)
+            } catch (e: IOException) {
+                Log.w(Tag, "Failed to save clipboard sync setting", e)
+            }
+        }
         XloidClipboardSync.start(this, serviceScope)
     }
 
