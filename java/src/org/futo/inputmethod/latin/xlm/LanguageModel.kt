@@ -318,7 +318,9 @@ class LanguageModel(
                     null,
                     0,
                     0
-                )
+                ).apply {
+                    mTransformerProbability = if (resultMode == "clueless") 0.0f else outProbabilities[i]
+                }
             )
         }
 

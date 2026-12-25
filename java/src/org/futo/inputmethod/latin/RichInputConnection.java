@@ -1379,6 +1379,8 @@ public final class RichInputConnection implements PrivateCommandPerformer {
         return steps;
     }
 
+    public boolean isComposingText(final String text) { return text.contentEquals(mComposingText); }
+
     public StringBuilder getComposingTextForDebug() {
         return mComposingText;
     }

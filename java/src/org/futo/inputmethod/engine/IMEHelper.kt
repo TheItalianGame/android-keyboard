@@ -7,6 +7,7 @@ import android.view.inputmethod.InputConnection
 import androidx.lifecycle.LifecycleCoroutineScope
 import androidx.lifecycle.lifecycleScope
 import org.futo.inputmethod.engine.general.ActionInputTransactionIME
+import org.futo.inputmethod.keyboard.NextKeyPredictor
 import org.futo.inputmethod.keyboard.KeyboardSwitcher
 import org.futo.inputmethod.latin.LatinIME
 import org.futo.inputmethod.latin.SuggestedWords
@@ -49,6 +50,18 @@ class IMEHelper(
             val kb = latinIME.latinIMELegacy.mKeyboardSwitcher.keyboard
             return Rect(0, 0, kb?.mBaseWidth ?: 1, kb?.mBaseHeight ?: 1)
         }
+
+    val nextKeyPredictor: NextKeyPredictor?
+        get() = latinIME.latinIMELegacy.mKeyboardSwitcher?.mainKeyboardView?.mKeyDetector?.nextKeyPredictor
+
+    fun updateNextKeyContext(prefix: String, enabled: Boolean) {
+        nextKeyPredictor?.setContext(prefix, enabled)
+    }
+
+    fun clearNextKeyPrediction() {
+        nextKeyPredictor?.clear()
+        updateBoostedCodePoints(null)
+    }
 
     public fun updateBoostedCodePoints(codes: Set<Int>?) {
         latinIME.latinIMELegacy.mKeyboardSwitcher?.mainKeyboardView?.mKeyDetector?.let {

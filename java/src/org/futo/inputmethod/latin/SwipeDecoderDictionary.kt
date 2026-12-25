@@ -437,6 +437,9 @@ class SwipeDecoderDictionary(val context: Context, val locale: Locale) : Diction
             right.addAll(segments.filter { it.pointerId == 1 }.map { transformSegment(it) })
         }
 
+        // Pointer IDs are not always 0 or 1. Use the legacy decoder if no segments remain.
+        if (left.isEmpty() && right.isEmpty()) return null
+
         val wordsContext = ngramContext?.fullContext
             ?.lineSequence()
             ?.lastOrNull()

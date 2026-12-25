@@ -326,6 +326,8 @@ public class SuggestedWords {
 
         private String mDebugString = "";
 
+        // Unmixed native completion weight, used only by the next-key predictor.
+        public float mTransformerProbability = 0.0f;
         public boolean mOriginatesFromTransformerLM = false;
         public boolean mOriginatesFromSwipeModel = false;
 

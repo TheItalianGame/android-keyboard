@@ -26,6 +26,8 @@ import org.futo.inputmethod.latin.uix.DataStoreHelper;
 import org.futo.inputmethod.latin.uix.settings.pages.PowerTypingSettings;
 
 import java.util.Set;
+import java.util.Map;
+import java.util.Collections;
 
 import javax.annotation.Nullable;
 
@@ -43,7 +45,10 @@ public class KeyDetector {
     private final Context mContext;
 
     @Nullable
-    private Set<Integer> mBoostedCodePoints;
+    private volatile Set<Integer> mBoostedCodePoints;
+    private final NextKeyPredictor mNextKeyPredictor = new NextKeyPredictor();
+
+    public NextKeyPredictor getNextKeyPredictor() { return mNextKeyPredictor; }
 
     public KeyDetector() {
         this(null, 0.0f /* keyHysteresisDistance */,
@@ -142,19 +147,26 @@ public class KeyDetector {
     }
 
     private float getAdaptiveDistance(final Key key, final int x, final int y,
-            @Nullable final AdaptiveHitboxExpansion expansion) {
-        final float distance = key.distanceToCenter(x, y);
-        if (expansion == null) return distance;
-        final float centerX = key.getX() + key.getWidth() * 0.5f;
-        final float centerY = key.getY() + key.getHeight() * 0.5f;
-        final float horizontalGrowth = x < centerX ? expansion.getLeft() : expansion.getRight();
-        final float verticalGrowth = y < centerY ? expansion.getTop() : expansion.getBottom();
-        // In an overlap, a confidently expanded edge receives a modest priority advantage.
-        return distance / (1.0f + Math.max(horizontalGrowth, verticalGrowth) * 1.4f);
+            @Nullable final AdaptiveHitboxExpansion expansion, final float probability,
+            final boolean dictionaryFallback) {
+        final float dx = (x - (key.getX() + key.getWidth() * 0.5f))
+                / Math.max(1.0f, key.getWidth());
+        final float dy = (y - (key.getY() + key.getHeight() * 0.5f))
+                / Math.max(1.0f, key.getHeight());
+        final float horizontalGrowth = expansion == null ? 0.0f
+                : dx < 0 ? expansion.getLeft() : expansion.getRight();
+        final float verticalGrowth = expansion == null ? 0.0f
+                : dy < 0 ? expansion.getTop() : expansion.getBottom();
+        return AdaptiveKeyScoring.score(dx, dy, horizontalGrowth, verticalGrowth,
+                probability, dictionaryFallback);
     }
 
     public void recordTouch(@Nullable final Key key, final int x, final int y) {
-        if (key == null || !isAdaptiveTouchEnabled()) {
+        final SettingsValues settings = Settings.getInstance().getCurrent();
+        if (key == null || !key.isEnabled() || !isAdaptiveTouchEnabled()
+                || settings == null || !settings.mUsePersonalizedDicts
+                || settings.mInputAttributes.mNoLearning || settings.mInputAttributes.mIsPasswordField) {
+            AdaptiveTouchModel.cancelCorrectionLearning();
             return;
         }
         final int code = key.getCode();
@@ -175,12 +187,8 @@ public class KeyDetector {
                 / Math.max(1.0f, key.getWidth());
         final float normalizedY = (touchY - (key.getY() + key.getHeight() * 0.5f))
                 / Math.max(1.0f, key.getHeight());
-        AdaptiveCorrectionCandidate correction = null;
-        if (DataStoreHelper.getSetting(PowerTypingSettings.AdaptiveCorrectionLearning)) {
-            correction = AdaptiveTouchModel.prepareLetter(mContext, code);
-        } else {
-            AdaptiveTouchModel.cancelCorrectionLearning();
-        }
+        final AdaptiveCorrectionCandidate correction = AdaptiveTouchModel.prepareLetter(
+                mContext, DataStoreHelper.getSetting(PowerTypingSettings.AdaptiveCorrectionLearning));
         float correctedX = 0.0f;
         float correctedY = 0.0f;
         if (correction != null) {
@@ -189,18 +197,13 @@ public class KeyDetector {
             correctedY = (correction.getTouchY() - (key.getY() + key.getHeight() * 0.5f))
                     / Math.max(1.0f, key.getHeight());
         }
-        AdaptiveTouchModel.record(mContext, code, normalizedX, normalizedY);
-        AdaptiveTouchModel.noteLetterTouch(code, touchX, touchY, correctedX, correctedY,
-                correction != null);
+        AdaptiveTouchModel.noteLetterTouch(mContext, code, touchX, touchY,
+                normalizedX, normalizedY, correctedX, correctedY, correction != null);
     }
 
     public void recordRepeatedBackspaceForCorrection() {
-        if (isAdaptiveTouchEnabled()
-                && DataStoreHelper.getSetting(PowerTypingSettings.AdaptiveCorrectionLearning)) {
-            AdaptiveTouchModel.noteBackspace();
-        } else {
-            AdaptiveTouchModel.cancelCorrectionLearning();
-        }
+        // Held delete can remove several characters or a whole selection per event.
+        AdaptiveTouchModel.cancelCorrectionLearning();
     }
 
     /**
@@ -221,52 +224,52 @@ public class KeyDetector {
         Key primaryKey = null;
 
         final SettingsValues settingsValues = Settings.getInstance().getCurrent();
+        final boolean usePrediction = settingsValues != null
+                && settingsValues.mUseDictionaryKeyBoosting
+                && settingsValues.mAutoCorrectionEnabledPerTextFieldSettings
+                && !settingsValues.mInputAttributes.mIsPasswordField;
+        final Map<Integer, Float> probabilities = usePrediction
+                && settingsValues.mTransformerPredictionEnabled
+                ? mNextKeyPredictor.snapshot() : Collections.emptyMap();
+        final Set<Integer> boosted = usePrediction ? mBoostedCodePoints : null;
+        final boolean adaptive = isAdaptiveTouchEnabled();
 
-        if(mBoostedCodePoints != null && !mBoostedCodePoints.isEmpty()) {
-            for (final Key key : mKeyboard.getNearestKeys(touchX, touchY)) {
-                final int adaptedX = getAdaptiveTouchX(key, touchX);
-                final int adaptedY = getAdaptiveTouchY(key, touchY);
-                if (mBoostedCodePoints.contains(key.getCode())) {
-                    // Using min distance to edge for boosted codepoints,
-                    // versus min distance to center for non boosted ones.
-                    final float distance = key.distanceToEdge(adaptedX, adaptedY);
-
-                    if(distance > Math.min(key.getWidth(), key.getHeight()) * 0.5f)
-                        continue;
-
-                    if(distance < minDistance) {
-                        minDistance = distance;
-                        primaryKey = key;
-                    }
-                }
-
-                // If we are on a non-word key (e.g. shift, backspace), disable boosting
-                // (break out of the loop and reset what we found)
-                if(key.isOnKey(adaptedX, adaptedY)
-                        && !settingsValues.isWordCodePoint(key.getCode())) {
-                    minDistance = Integer.MAX_VALUE;
-                    primaryKey = null;
-                    break;
+        // Preserve space, punctuation and action keys at their actual hitboxes.
+        for (final Key key : mKeyboard.getNearestKeys(touchX, touchY)) {
+            if (!Character.isLetterOrDigit(key.getCode()) && key.isOnKey(touchX, touchY)) {
+                final float distance = key.distanceToCenter(touchX, touchY);
+                if (distance < minDistance) {
+                    minDistance = distance;
+                    primaryKey = key;
                 }
             }
         }
+        if (primaryKey != null) return primaryKey;
 
-        for (final Key key: mKeyboard.getNearestKeys(touchX, touchY)) {
+        for (final Key key : mKeyboard.getNearestKeys(touchX, touchY)) {
             final int adaptedX = getAdaptiveTouchX(key, touchX);
             final int adaptedY = getAdaptiveTouchY(key, touchY);
             final AdaptiveHitboxExpansion expansion = getAdaptiveHitboxExpansion(key);
-            // An edge key always has its enlarged hitbox to respond to an event that occurred in
-            // the empty area around the key. (@see Key#markAsLeftEdge(KeyboardParams)} etc.)
-            if (!isOnAdaptiveKey(key, adaptedX, adaptedY, expansion)) {
-                continue;
-            }
-            final float distance = getAdaptiveDistance(key, adaptedX, adaptedY, expansion);
-            if (distance > minDistance) {
-                continue;
-            }
-            // To take care of hitbox overlaps, we compare key's code here too.
+            final int code = Character.toLowerCase(key.getCode());
+            final float probability = probabilities.containsKey(code) ? probabilities.get(code) : 0.0f;
+            final boolean fallback = probabilities.isEmpty() && boosted != null
+                    && (boosted.contains(code) || boosted.contains(Character.toUpperCase(code)));
+            final Rect hitBox = key.getHitBox();
+            final boolean predictedNeighbor = Character.isLetterOrDigit(code)
+                    && (probability > 0.0f || fallback)
+                    && adaptedX >= hitBox.left - key.getWidth() * 0.18f
+                    && adaptedX < hitBox.right + key.getWidth() * 0.18f
+                    && adaptedY >= hitBox.top - key.getHeight() * 0.18f
+                    && adaptedY < hitBox.bottom + key.getHeight() * 0.18f;
+            // Retain the original area too: independently shifted keys must not create dead gaps.
+            if (!key.isOnKey(touchX, touchY)
+                    && !isOnAdaptiveKey(key, adaptedX, adaptedY, expansion)
+                    && !predictedNeighbor) continue;
+            final float distance = adaptive || usePrediction
+                    ? getAdaptiveDistance(key, adaptedX, adaptedY, expansion, probability, fallback)
+                    : key.distanceToCenter(touchX, touchY);
             if (primaryKey == null || distance < minDistance
-                    || key.getCode() > primaryKey.getCode()) {
+                    || (distance == minDistance && key.getCode() > primaryKey.getCode())) {
                 minDistance = distance;
                 primaryKey = key;
             }

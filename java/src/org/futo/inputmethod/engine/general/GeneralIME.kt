@@ -25,6 +25,7 @@ import org.futo.inputmethod.engine.IMEMessage
 import org.futo.inputmethod.engine.NonExpandableSuggestionBar
 import org.futo.inputmethod.event.Event
 import org.futo.inputmethod.event.InputTransaction
+import org.futo.inputmethod.keyboard.NextKeyPredictor
 import org.futo.inputmethod.keyboard.KeyboardSwitcher
 import org.futo.inputmethod.latin.BuildConfig
 import org.futo.inputmethod.latin.Dictionary
@@ -538,17 +539,25 @@ class GeneralIME(val helper: IMEHelper) : IMEInterface, WordLearner, SuggestionS
     var updateSuggestionJob: Job? = null
     var lmUpdateJob: Job? = null
     private suspend fun updateSuggestionsDictionaryInternal(inputStyle: Int, sequenceNumber: Int) {
+        val revision = inputLogic.compositionRevision
         // This method returns null for us if LM is disabled
         val predictionInputValues = languageModelFacilitator.makePredictionInputValues(inputStyle)
 
         var dictResult: SuggestedWords? = null
         var lmResult: ArrayList<SuggestedWordInfo>? = null
         if(predictionInputValues != null) {
+            val touchPredictor = helper.nextKeyPredictor
+            val touchRequest = touchPredictor?.request(predictionInputValues.composedData.mTypedWord)
             // This runs asynchronously
             val lmResultHolder = AsyncResultHolder<ArrayList<SuggestedWordInfo>?>("LMSuggest")
             lmUpdateJob?.cancel()
             lmUpdateJob = helper.lifecycleScope.launch(languageModelFacilitator.languageModelScope) {
                 val result = languageModelFacilitator.getLanguageModelSuggestions(predictionInputValues)
+                if (touchRequest != null && result != null) {
+                    touchPredictor.accept(touchRequest, result.filter {
+                        suggestionBlacklist.isSuggestedWordOk(it)
+                    }.map { NextKeyPredictor.Completion(it.mWord, it.mTransformerProbability) })
+                }
                 lmResultHolder.set(result ?: arrayListOf())
             }
 
@@ -574,6 +583,12 @@ class GeneralIME(val helper: IMEHelper) : IMEInterface, WordLearner, SuggestionS
             ) { suggestedWords -> dictResult = suggestedWords }
         }
 
+        if (inputStyle == SuggestedWords.INPUT_STYLE_TYPING && settings.current.mLiveWordCorrection
+            && predictionInputValues != null && !lmResult.isNullOrEmpty()) {
+            updateLiveCorrection(revision, sequenceNumber, predictionInputValues.composedData.mTypedWord,
+                dictResult?.mTypedWordValid == true, lmResult)
+        }
+
         when {
             !lmResult.isNullOrEmpty() && dictResult != null && predictionInputValues != null -> {
                 val processed = languageModelFacilitator.processAndMergeSuggestions(
@@ -582,11 +597,8 @@ class GeneralIME(val helper: IMEHelper) : IMEInterface, WordLearner, SuggestionS
                     lmResult
                 )
                 if(processed != null) {
-                    onGetSuggestedWords(
-                        withFieldAutofillSuggestions(processed, inputStyle, sequenceNumber),
-                        inputStyle,
-                        sequenceNumber
-                    )
+                    val words = withFieldAutofillSuggestions(processed, inputStyle, sequenceNumber)
+                    onGetSuggestedWords(words, inputStyle, sequenceNumber)
                 } else {
                     throwIfDebug(IllegalStateException(
                         "The processAndMergeSuggestions method should not typically return null"
@@ -624,6 +636,26 @@ class GeneralIME(val helper: IMEHelper) : IMEInterface, WordLearner, SuggestionS
         }
     }
 
+
+    private fun updateLiveCorrection(revision: Long, sequenceNumber: Int, raw: String,
+                                     dictionaryAcceptsLiteral: Boolean,
+                                     modelWords: List<SuggestedWordInfo>) {
+        val top = modelWords.maxByOrNull { it.mTransformerProbability } ?: return
+        val weight = top.mTransformerProbability
+        if (weight <= 0f || !suggestionBlacklist.isSuggestedWordOk(top)) return
+        // Strip ordering also serves shortcuts, personal dictionary entries and autofill.
+        // Use the tap decoder's own ranking to decide what to display in the composing span.
+        val word = if (top.mWord.equals(raw, true)) raw else top.mWord
+        val others = modelWords.filterNot { it.mWord.equals(word, true) }
+        val competitor = others.maxOfOrNull { it.mTransformerProbability.coerceAtLeast(0f) } ?: 0f
+        // Literal continuations are competing interpretations of an unfinished word.
+        val literalMass = others.filter { it.mWord.startsWith(raw, true) }
+            .sumOf { it.mTransformerProbability.coerceAtLeast(0f).toDouble() }.toFloat()
+        helper.lifecycleScope.launch(Dispatchers.Main) {
+            if (sequenceId.get() == sequenceNumber)
+                inputLogic.maybeShowLiveCorrection(revision, raw, word, weight, competitor, literalMass, dictionaryAcceptsLiteral)
+        }
+    }
 
     private var sequenceId = AtomicInteger(0)
     private val sequenceIdCompleted = AtomicInteger(0)

@@ -211,6 +211,9 @@ class ScreenshotHelper(
                     if(!cursor.moveToNext()) break
                 }
             }
+        } catch (e: IllegalArgumentException) {
+            // MediaStore can lose its external volume while storage is unavailable.
+            Log.w(TAG, "Screenshot storage is unavailable; skipping scan", e)
         }catch(e: Exception) {
             throwIfDebug(e)
         }

@@ -44,7 +44,6 @@ import org.futo.inputmethod.latin.uix.settings.UserSettingsMenu
 import org.futo.inputmethod.latin.uix.settings.userSettingNavigationItem
 import org.futo.inputmethod.latin.uix.settings.userSettingToggleDataStore
 import org.futo.inputmethod.latin.uix.settings.useDataStoreValue
-import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -80,6 +79,8 @@ private fun AdaptiveTouchMap() {
     var refresh by remember { mutableIntStateOf(0) }
     val offsets = remember(refresh) { AdaptiveTouchModel.snapshot(context) }
     val maximumGrowth = useDataStoreValue(PowerTypingSettings.AdaptiveKeyGrowth)
+    val adaptiveEnabled = useDataStoreValue(PowerTypingSettings.AdaptiveTouch)
+    val resizingEnabled = useDataStoreValue(PowerTypingSettings.AdaptiveKeyResizing)
     val keyColor = MaterialTheme.colorScheme.surfaceVariant
     val lineColor = MaterialTheme.colorScheme.primary
     val heatColor = MaterialTheme.colorScheme.tertiary
@@ -113,26 +114,13 @@ private fun AdaptiveTouchMap() {
                     else -> 0.0f
                 }
                 val rowGrowth = row.map {
-                    AdaptiveTouchModel.getHitboxExpansion(context, it.code, maximumGrowth)
-                }
-                // Shared weighted boundaries make growth zero-sum: one key's gain is its
-                // neighbor's loss, matching the winner-selection algorithm used while typing.
-                val touchBoundaries = FloatArray(row.length + 1)
-                touchBoundaries[0] = rowOffset
-                touchBoundaries[row.length] = rowOffset + row.length * keyWidth
-                for (boundary in 1 until row.length) {
-                    val leftCenter = rowOffset + (boundary - 0.5f) * keyWidth
-                    val rightCenter = rowOffset + (boundary + 0.5f) * keyWidth
-                    val leftScale = 1.0f + rowGrowth[boundary - 1].right * 1.4f
-                    val rightScale = 1.0f + rowGrowth[boundary].left * 1.4f
-                    touchBoundaries[boundary] =
-                        (leftScale * rightCenter + rightScale * leftCenter) /
-                                (leftScale + rightScale)
+                    AdaptiveTouchModel.getHitboxExpansion(context, it.code,
+                        if (adaptiveEnabled && resizingEnabled) maximumGrowth else 0)
                 }
                 row.forEachIndexed { column, char ->
                     val left = rowOffset + column * keyWidth
                     val top = rowIndex * keyHeight
-                    val center = Offset(left + keyWidth * 0.46f, top + keyHeight * 0.45f)
+                    val center = Offset(left + keyWidth * 0.5f, top + keyHeight * 0.5f)
                     val growth = rowGrowth[column]
                     drawRoundRect(
                         color = keyColor,
@@ -140,25 +128,23 @@ private fun AdaptiveTouchMap() {
                         size = Size(keyWidth - 4.dp.toPx(), keyHeight - 4.dp.toPx()),
                         cornerRadius = androidx.compose.ui.geometry.CornerRadius(8.dp.toPx())
                     )
-                    val touchLeft = touchBoundaries[column]
-                    val touchRight = touchBoundaries[column + 1]
-                    val redistributed = abs(touchLeft - left) > 0.25f
-                            || abs(touchRight - (left + keyWidth)) > 0.25f
-                            || growth.top + growth.bottom > 0.0f
-                    if (redistributed) {
-                        val ownsExtraArea = (growth.left + growth.right
-                                + growth.top + growth.bottom) > 0.0f
-                        drawRect(
-                            color = growthColor.copy(alpha = if (ownsExtraArea) 0.11f else 0.035f),
-                            topLeft = Offset(touchLeft, top + 1.dp.toPx()),
-                            size = Size(touchRight - touchLeft, keyHeight - 2.dp.toPx()),
+                    val offsetX = if (adaptiveEnabled) offsets[char]?.x ?: 0.0f else 0.0f
+                    val offsetY = if (adaptiveEnabled) offsets[char]?.y ?: 0.0f else 0.0f
+                    // Show the same shifted/expanded rectangle used by KeyDetector. The original
+                    // key area remains eligible too; overlaps are resolved by distance and LM bias.
+                    if (offsetX != 0.0f || offsetY != 0.0f
+                        || growth.left + growth.right + growth.top + growth.bottom > 0.0f) {
+                        val touchOrigin = Offset(
+                            left + (offsetX - growth.left) * keyWidth,
+                            top + (offsetY - growth.top) * keyHeight,
                         )
-                        drawRect(
-                            color = growthColor.copy(alpha = if (ownsExtraArea) 0.9f else 0.5f),
-                            topLeft = Offset(touchLeft, top + 1.dp.toPx()),
-                            size = Size(touchRight - touchLeft, keyHeight - 2.dp.toPx()),
-                            style = Stroke(width = 1.5.dp.toPx()),
+                        val touchSize = Size(
+                            keyWidth * (1.0f + growth.left + growth.right),
+                            keyHeight * (1.0f + growth.top + growth.bottom),
                         )
+                        drawRect(growthColor.copy(alpha = 0.08f), touchOrigin, touchSize)
+                        drawRect(growthColor.copy(alpha = 0.9f), touchOrigin, touchSize,
+                            style = Stroke(width = 1.5.dp.toPx()))
                     }
                     offsets[char]?.let { learned ->
                         val grid = AdaptiveTouchModel.HEAT_GRID_SIZE
@@ -194,8 +180,8 @@ private fun AdaptiveTouchMap() {
                             }
                         }
                         val learnedPoint = Offset(
-                            center.x + learned.x * keyWidth,
-                            center.y + learned.y * keyHeight,
+                            center.x + offsetX * keyWidth,
+                            center.y + offsetY * keyHeight,
                         )
                         drawLine(lineColor.copy(alpha = 0.65f), center, learnedPoint,
                             strokeWidth = 2.dp.toPx())

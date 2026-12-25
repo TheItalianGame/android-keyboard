@@ -26,6 +26,7 @@ object BatchInputConverter {
             if((i == 0) || (i == (size - 1))) {
                 val key =
                     keyDetector.detectHitKey(coords[i].first, coords[i].second)?.label ?: continue
+                if (key.isEmpty()) continue
                 if(s.isNotEmpty() && s.last() == key.first()) continue
                 s += key
                 outX.add(x[i])
@@ -49,6 +50,7 @@ object BatchInputConverter {
             if(dot < 0.86) {
                 val key =
                     keyDetector.detectHitKey(coords[i].first, coords[i].second)?.label ?: continue
+                if (key.isEmpty()) continue
                 if(s.isNotEmpty() && s.last() == key.first()) continue
                 s += key
                 outX.add(x[i])

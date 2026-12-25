@@ -32,6 +32,7 @@ import org.futo.inputmethod.engine.IMEHelper;
 import org.futo.inputmethod.engine.general.GeneralIME;
 import org.futo.inputmethod.event.Event;
 import org.futo.inputmethod.event.InputTransaction;
+import org.futo.inputmethod.keyboard.AdaptiveTouchModel;
 import org.futo.inputmethod.keyboard.Keyboard;
 import org.futo.inputmethod.keyboard.KeyboardSwitcher;
 import org.futo.inputmethod.latin.BinaryDictionary;
@@ -96,6 +97,16 @@ public final class InputLogic {
     private static final boolean COMPOSITION_TEXT_AFTER = false;
 
     private static final String TAG = InputLogic.class.getSimpleName();
+
+    private final android.os.Handler mMainHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final LiveWordCorrection mLiveWord = new LiveWordCorrection();
+    private volatile long mCompositionRevision;
+    public long getCompositionRevision() { return mCompositionRevision; }
+
+    private void resetLiveWord() {
+        mCompositionRevision++;
+        mLiveWord.reset();
+    }
 
     private final IMEHelper mImeHelper;
     private final GeneralIME mIme;
@@ -234,7 +245,14 @@ public final class InputLogic {
      * @param combiningSpec the combining spec string for this subtype
      * @param settingsValues the current settings values
      */
+    private void clearAdaptiveInputState() {
+        resetLiveWord();
+        AdaptiveTouchModel.cancelCorrectionLearning();
+        mImeHelper.clearNextKeyPrediction();
+    }
+
     public void startInput(final String combiningSpec, final SettingsValues settingsValues) {
+        clearAdaptiveInputState();
         mEnteredText = null;
         mWordBeingCorrectedByCursor = null;
         numCursorUpdatesSinceInputStarted = 0;
@@ -326,6 +344,7 @@ public final class InputLogic {
      * Clean up the input logic after input is finished.
      */
     public void finishInput() {
+        clearAdaptiveInputState();
         rememberCommittedEmail();
         resetInput();
         clearRememberedSuggestedWords();
@@ -369,6 +388,7 @@ public final class InputLogic {
      * @return the complete transaction object
      */
     public InputTransaction onTextInput(final SettingsValues settingsValues, final Event event, final int keyboardShiftMode) {
+        clearAdaptiveInputState();
         final String rawText = event.getTextToCommit().toString();
         final InputTransaction inputTransaction = new InputTransaction(settingsValues, event,
                 SystemClock.uptimeMillis(), mSpaceState,
@@ -408,6 +428,7 @@ public final class InputLogic {
     private void insertSuggestionAndKeepComposing(final SettingsValues settingsValues,
                                                   final String word,
                                                   final boolean updateSuggestions) {
+        clearAdaptiveInputState();
         final boolean needToUpdateSuggestionStrip = updateSuggestions && word != mWordComposer.getTypedWord();
 
         if(word.indexOf(' ') != -1 || mWordComposer.isBatchMode()) {
@@ -438,6 +459,7 @@ public final class InputLogic {
     public InputTransaction onPickSuggestionManually(final SettingsValues settingsValues,
             final SuggestedWordInfo suggestionInfo, final int keyboardShiftState,
             final int currentKeyboardScriptId) {
+        clearAdaptiveInputState();
         final SuggestedWords suggestedWords = mSuggestedWords;
         final String suggestion = suggestionInfo.mWord;
         // If this is a punctuation picked from the suggestion strip, pass it to onCodeInput
@@ -596,6 +618,13 @@ public final class InputLogic {
             return false;
         }
 
+        final boolean hadLivePreview = mLiveWord.getPreview() != null;
+        clearAdaptiveInputState();
+        if (hadLivePreview) {
+            // An external cursor move is relative to the displayed word, which can differ in length.
+            resetEntireInputState(newSelStart, newSelEnd, true);
+            return true;
+        }
         // TODO: the following is probably better done in resetEntireInputState().
         // it should only happen when the cursor moved, and the very purpose of the
         // test below is to narrow down whether this happened or not. Likewise with
@@ -682,6 +711,22 @@ public final class InputLogic {
     public InputTransaction onCodeInput(final SettingsValues settingsValues,
             @Nonnull final Event event, final int keyboardShiftMode,
             final int currentKeyboardScriptId) {
+        mCompositionRevision++;
+        if (event.mKeyCode == Constants.CODE_DELETE && mLiveWord.getPreview() != null
+                && !mConnection.hasSelection() && mWordComposer.isComposingWord()) {
+            mLiveWord.reject();
+            mWordComposer.setAutoCorrection(null);
+            mIsAutoCorrectionIndicatorOn = false;
+            setComposingTextInternal(mWordComposer.getTypedWord(), 1);
+            AdaptiveTouchModel.cancelCorrectionLearning();
+            mImeHelper.clearNextKeyPrediction();
+            final InputTransaction undo = new InputTransaction(settingsValues, event,
+                    SystemClock.uptimeMillis(), mSpaceState, getActualCapsMode(settingsValues, keyboardShiftMode));
+            undo.setDidAffectContents();
+            undo.setRequiresUpdateSuggestions();
+            undo.requireShiftUpdate(InputTransaction.SHIFT_UPDATE_NOW);
+            return undo;
+        }
         mWordBeingCorrectedByCursor = null;
 
         if(settingsValues.needsToLookupSuggestions()) {
@@ -755,7 +800,8 @@ public final class InputLogic {
 
         updateBoostedCodePoints(
                 settingsValues,
-                settingsValues.isWordCodePoint(processedEvent.mCodePoint)
+                settingsValues.isWordCodePoint(processedEvent.mCodePoint),
+                processedEvent.mCodePoint == Constants.CODE_SPACE
         );
 
         updateUiInputState();
@@ -770,7 +816,8 @@ public final class InputLogic {
      */
     private void updateBoostedCodePoints(
             final SettingsValues settingsValues,
-            final boolean wasWordCodePoint
+            final boolean wasWordCodePoint,
+            final boolean wasSpace
     ) {
         Set<Integer> boostedCodePoints = null;
         // Require key boosting setting to be enabled
@@ -786,10 +833,20 @@ public final class InputLogic {
         }
 
         mImeHelper.updateBoostedCodePoints(boostedCodePoints);
+        mImeHelper.updateNextKeyContext(mWordComposer.getTypedWord(),
+                settingsValues.mUseDictionaryKeyBoosting
+                        && settingsValues.mTransformerPredictionEnabled
+                        && settingsValues.mAutoCorrectionEnabledPerTextFieldSettings
+                        && !settingsValues.mInputAttributes.mIsPasswordField
+                        && !mWordComposer.isBatchMode()
+                        && !mConnection.hasSelection()
+                        && (wasWordCodePoint || wasSpace)
+                        && !AccessibilityUtils.getInstance().isAccessibilityEnabled());
     }
 
     public void onStartBatchInput(final SettingsValues settingsValues,
             final KeyboardSwitcher keyboardSwitcher) {
+        clearAdaptiveInputState();
         mWordBeingCorrectedByCursor = null;
         mInputLogicHandler.onStartBatchInput();
 
@@ -864,14 +921,38 @@ public final class InputLogic {
 
     // TODO: on the long term, this method should become private, but it will be difficult.
     // Especially, how do we deal with InputMethodService.onDisplayCompletions?
+    public void maybeShowLiveCorrection(final long revision, final String raw, final String candidate,
+            final float weight, final float competitor, final float literalMass, final boolean knownWord) {
+        final SettingsValues settings = Settings.getInstance().getCurrent();
+        if (mCompositionRevision != revision || !settings.mLiveWordCorrection
+                || !settings.mAutoCorrectionEnabledPerUserSettings || !settings.mTransformerPredictionEnabled
+                || settings.mInputAttributes.mIsEmailField || settings.mInputAttributes.mIsUriField
+                || settings.mInputAttributes.mIsPasswordField || settings.mInputAttributes.mIsCodeField
+                || mWordComposer.isBatchMode() || mWordComposer.isResumed() || !mWordComposer.isComposingWord()
+                || mWordComposer.isCursorFrontOrMiddleOfComposingWord() || mConnection.hasSelection()
+                || !raw.equals(mWordComposer.getTypedWord()) || mConnection.textBeforeCursorLooksLikeURL()) return;
+        final LiveWordCorrection.Preview preview = mLiveWord.getPreview();
+        if (!mConnection.isComposingText(preview == null ? raw : preview.getDisplay())) return;
+        if (mLiveWord.consider(raw, candidate, weight, competitor, literalMass, knownWord)) {
+            final int cursor = mConnection.getExpectedSelectionEnd();
+            setComposingTextInternal(getTextWithUnderline(candidate), 1);
+            mConnection.send();
+            afterEventCursorDelta(cursor, mConnection.getExpectedSelectionEnd() - cursor);
+            // Drop ambiguous samples so that accepting this word does not reinforce its mistap.
+            AdaptiveTouchModel.cancelCorrectionLearning();
+        }
+    }
+
     public void setSuggestedWords(final SuggestedWords suggestedWords) {
         if(mWordComposer.isComposingWord() && !suggestedWords.isEmpty()) {
-            rememberSuggestedWords(mConnection.getExpectedSelectionStart() - mWordComposer.sizeBeforeCursor(),
+            final LiveWordCorrection.Preview preview = mLiveWord.getPreview();
+            final int displayedLength = preview == null ? mWordComposer.sizeBeforeCursor() : preview.getDisplay().length();
+            rememberSuggestedWords(mConnection.getExpectedSelectionStart() - displayedLength,
                     mWordComposer.getTypedWord(), suggestedWords);
         }
         if (!suggestedWords.isEmpty()) {
             suggestedWords.mWillAutoCorrect = suggestedWords.mWillAutoCorrect
-                    && !mConnection.textBeforeCursorLooksLikeURL();
+                    && !mLiveWord.getRejected() && !mConnection.textBeforeCursorLooksLikeURL();
             final SuggestedWordInfo suggestedWordInfo;
             if (suggestedWords.mWillAutoCorrect) {
                 suggestedWordInfo = suggestedWords.getInfo(SuggestedWords.INDEX_OF_AUTO_CORRECTION);
@@ -889,13 +970,21 @@ public final class InputLogic {
         if (mIsAutoCorrectionIndicatorOn != newAutoCorrectionIndicator
                 && mWordComposer.isComposingWord() && mConnection.useAutoCorrectIndicator()) {
             mIsAutoCorrectionIndicatorOn = newAutoCorrectionIndicator;
-            final CharSequence textWithUnderline =
-                    getTextWithUnderline(mWordComposer.getTypedWord());
+            final long revision = mCompositionRevision;
+            final String raw = mWordComposer.getTypedWord();
             // TODO: when called from an updateSuggestionStrip() call that results from a posted
             // message, this is called outside any batch edit. Potentially, this may result in some
             // janky flickering of the screen, although the display speed makes it unlikely in
             // the practice.
-            setComposingTextInternal(textWithUnderline, 1);
+            mMainHandler.post(() -> {
+                if (revision != mCompositionRevision || !mWordComposer.isComposingWord()
+                        || !raw.equals(mWordComposer.getTypedWord())) return;
+                final LiveWordCorrection.Preview preview = mLiveWord.getPreview();
+                final String display = preview == null ? raw : preview.getDisplay();
+                if (mConnection.isComposingText(display)) {
+                    setComposingTextInternal(getTextWithUnderline(display), 1);
+                }
+            });
         }
     }
 
@@ -1260,7 +1349,7 @@ public final class InputLogic {
             if (mWordComposer.isSingleLetter()) {
                 mWordComposer.setCapitalizedModeAtStartComposingTime(inputTransaction.mShiftState);
             }
-            setComposingTextInternal(getTextWithUnderline(mWordComposer.getTypedWord()), 1);
+            setComposingTextInternal(getTextWithUnderline(mLiveWord.append(mWordComposer.getTypedWord())), 1);
         } else {
             final boolean swapWeakSpace = tryStripSpaceAndReturnWhetherShouldSwapInstead(event,
                     inputTransaction);
@@ -1581,10 +1670,10 @@ public final class InputLogic {
             }
             inputTransaction.setRequiresUpdateSuggestions();
         } else {
+            final String lastComposedWord = mLastComposedWord.mTypedWord;
             if (mLastComposedWord.canRevertCommit()
-                    && inputTransaction.mSettingsValues.mBackspaceUndoesAutocorrect) {
-                final String lastComposedWord = mLastComposedWord.mTypedWord;
-                revertCommit(inputTransaction, inputTransaction.mSettingsValues);
+                    && inputTransaction.mSettingsValues.mBackspaceUndoesAutocorrect
+                    && revertCommit(inputTransaction, inputTransaction.mSettingsValues)) {
                 StatsUtils.onRevertAutoCorrect(mImeHelper.getContext(), lastComposedWord);
                 StatsUtils.onWordCommitUserTyped(lastComposedWord, mWordComposer.isBatchMode());
                 // Restart suggestions when backspacing into a reverted word. This is required for
@@ -2304,8 +2393,9 @@ public final class InputLogic {
      *
      * @param inputTransaction The transaction in progress.
      * @param settingsValues the current values of the settings.
+     * @return whether the correction was reverted; otherwise handle a normal backspace.
      */
-    private void revertCommit(final InputTransaction inputTransaction,
+    private boolean revertCommit(final InputTransaction inputTransaction,
             final SettingsValues settingsValues) {
         final CharSequence originallyTypedWord = mLastComposedWord.mTypedWord;
         final String originallyTypedWordString =
@@ -2320,19 +2410,14 @@ public final class InputLogic {
         final boolean usePhantomSpace = separatorString.equals(Constants.STRING_SPACE);
         // We want java chars, not codepoints for the following.
         int separatorLength = separatorString.length();
-        // TODO: should we check our saved separator against the actual contents of the text view?
         final int deleteLength = cancelLength + separatorLength;
-        if (DebugFlags.DEBUG_ENABLED) {
-            if (mWordComposer.isComposingWord()) {
-                throw new RuntimeException("revertCommit, but we are composing a word");
-            }
-            final CharSequence wordBeforeCursor =
-                    mConnection.getTextBeforeCursor(deleteLength, 0).subSequence(0, cancelLength);
-            if (!TextUtils.equals(committedWord, wordBeforeCursor)) {
-                throw new RuntimeException("revertCommit check failed: we thought we were "
-                        + "reverting \"" + committedWord
-                        + "\", but before the cursor we found \"" + wordBeforeCursor + "\"");
-            }
+        // The editor may have changed its text or selection since the correction.
+        // Never replace unrelated text using a stale commit, even in release builds.
+        if (mWordComposer.isComposingWord() || mConnection.hasSelection()
+                || !mConnection.sameAsTextBeforeCursor(committedWordString + separatorString)) {
+            mLastComposedWord = LastComposedWord.NOT_A_COMPOSED_WORD;
+            Log.w(TAG, "Skipping autocorrect undo because the editor state changed");
+            return false;
         }
         mConnection.deleteTextBeforeCursor(deleteLength);
         if (!TextUtils.isEmpty(committedWord)) {
@@ -2401,6 +2486,7 @@ public final class InputLogic {
 
         // We have a separator between the word and the cursor: we should show predictions.
         inputTransaction.setRequiresUpdateSuggestions();
+        return true;
     }
 
     /**
@@ -2486,8 +2572,14 @@ public final class InputLogic {
         if (spacingAndPunctuations.currentLanguageHasSpaces) {
             // If we are typing in a language with spaces we can just look up the previous
             // word information from textview.
-            return mConnection.getNgramContextFromNthPreviousWord(
+            final NgramContext context = mConnection.getNgramContextFromNthPreviousWord(
                     spacingAndPunctuations, nthPreviousWord);
+            final LiveWordCorrection.Preview preview = mLiveWord.getPreview();
+            if (preview != null && context.fullContext.endsWith(preview.getDisplay())) {
+                context.fullContext = context.fullContext.substring(0,
+                        context.fullContext.length() - preview.getDisplay().length()) + preview.getRaw();
+            }
+            return context;
         }
         if (LastComposedWord.NOT_A_COMPOSED_WORD == mLastComposedWord) {
             return NgramContext.BEGINNING_OF_SENTENCE;
@@ -2598,6 +2690,7 @@ public final class InputLogic {
      * @param alsoResetLastComposedWord whether to also reset the last composed word.
      */
     private void resetComposingState(final boolean alsoResetLastComposedWord) {
+        resetLiveWord();
         mWordComposer.reset(alsoResetLastComposedWord);
         if (alsoResetLastComposedWord) {
             mLastComposedWord = LastComposedWord.NOT_A_COMPOSED_WORD;
@@ -2822,6 +2915,13 @@ public final class InputLogic {
      */
     private boolean commitCurrentAutoCorrection(final SettingsValues settingsValues,
             final String separator) {
+        final LiveWordCorrection.Preview live = mLiveWord.getPreview();
+        if (mLiveWord.getRejected() || live != null) {
+            final String chosen = live == null ? mWordComposer.getTypedWord() : live.getDisplay();
+            commitChosenWord(settingsValues, chosen, live == null ? LastComposedWord.COMMIT_TYPE_USER_TYPED_WORD
+                    : LastComposedWord.COMMIT_TYPE_DECIDED_WORD, separator, 0);
+            return true;
+        }
         // Complete any pending suggestions query first
         if(!ensureSuggestionStripCompleted(settingsValues, separator)) {
             mConnection.finishComposingText();
@@ -2874,6 +2974,7 @@ public final class InputLogic {
      */
     private void commitChosenWord(final SettingsValues settingsValues, final String chosenWord,
             final int commitType, final String separatorString, final int importance) {
+        resetLiveWord();
         long startTimeMillis = 0;
         if (DebugFlags.DEBUG_ENABLED) {
             startTimeMillis = System.currentTimeMillis();

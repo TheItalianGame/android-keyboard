@@ -54,6 +54,8 @@ object AdaptiveTouchModel {
         val code: Int,
         val touchX: Int,
         val touchY: Int,
+        val normalizedX: Float,
+        val normalizedY: Float,
         val timestamp: Long,
     )
 
@@ -113,7 +115,7 @@ object AdaptiveTouchModel {
         weight: Int,
         correction: Boolean,
     ) {
-        if (!Character.isLetterOrDigit(code)) return
+        if (!Character.isLetterOrDigit(code) || !normalizedX.isFinite() || !normalizedY.isFinite()) return
         val canonical = canonicalCode(code)
         val old = get(context, canonical)
         val cell = heatCell(normalizedX, normalizedY)
@@ -125,7 +127,7 @@ object AdaptiveTouchModel {
                 || (normalizedX * normalizedX + normalizedY * normalizedY
                     > HARD_REJECT_RADIUS_SQUARED)
         // Beyond the neighboring-key area is an edit or stray touch, not useful training data.
-        if (correction && isHardOutlier) return
+        if (isHardOutlier) return
         // A neighboring-key correction may be genuine, but must repeat in the same heat cell.
         val hasFarEdgeEvidence = correction && old.corrections >= 2
                 && old.heat[cell] >= FAR_EDGE_EVIDENCE
@@ -230,7 +232,19 @@ object AdaptiveTouchModel {
     /** Called before recording a letter. It returns the deleted tap aligned to this replacement. */
     @JvmStatic
     @Synchronized
-    fun prepareLetter(context: Context, replacementCode: Int): AdaptiveCorrectionCandidate? {
+    fun prepareLetter(context: Context, learnCorrections: Boolean): AdaptiveCorrectionCandidate? {
+        val newest = wordHistory.lastOrNull() ?: deletedNewestFirst.firstOrNull()
+        if (newest != null && SystemClock.elapsedRealtime() - newest.timestamp > HISTORY_WINDOW_MS) {
+            cancelCorrectionLearning()
+        }
+        if (!learnCorrections) {
+            stagedCorrection = null
+            activeDeleted = null
+            deletedNewestFirst.clear()
+            replacements.clear()
+            hadRetainedPrefix = false
+            return null
+        }
         // A previously completed correction survived another key, so it is now trustworthy.
         confirmStagedCorrection(context)
         if (activeDeleted == null && deletedNewestFirst.isNotEmpty()) {
@@ -247,9 +261,12 @@ object AdaptiveTouchModel {
     @JvmStatic
     @Synchronized
     fun noteLetterTouch(
+        context: Context,
         code: Int,
         touchX: Int,
         touchY: Int,
+        normalizedX: Float,
+        normalizedY: Float,
         originalTouchOnReplacementX: Float,
         originalTouchOnReplacementY: Float,
         hasCorrectionCandidate: Boolean,
@@ -263,8 +280,10 @@ object AdaptiveTouchModel {
                     originalTouchOnReplacementX, originalTouchOnReplacementY))
             }
         }
-        wordHistory.add(Tap(canonical, touchX, touchY, SystemClock.elapsedRealtime()))
-        if (wordHistory.size > MAX_WORD_HISTORY) wordHistory.removeAt(0)
+        wordHistory.add(Tap(canonical, touchX, touchY, normalizedX, normalizedY,
+            SystemClock.elapsedRealtime()))
+        // Keep a bounded uncommitted tail. A deleted tap never trains the wrong key.
+        if (wordHistory.size > MAX_WORD_HISTORY) recordAcceptedTap(context, wordHistory.removeAt(0))
 
         if (active != null && replacements.size == active.size) {
             val mismatches = replacements.filter {
@@ -300,22 +319,26 @@ object AdaptiveTouchModel {
         val now = SystemClock.elapsedRealtime()
         val deleted = wordHistory.removeLastOrNull()
         if (deleted == null || now - deleted.timestamp > HISTORY_WINDOW_MS) {
-            deletedNewestFirst.clear()
+            cancelCorrectionLearning()
             return
         }
         deletedNewestFirst.add(deleted)
     }
 
+    private fun recordAcceptedTap(context: Context, tap: Tap) {
+        record(context, tap.code, tap.normalizedX, tap.normalizedY)
+    }
+
     @JvmStatic
     @Synchronized
     fun noteWordBoundary(context: Context) {
-        // A boundary confirms a complete replacement, but incomplete rewrites are discarded.
-        confirmStagedCorrection(context)
-        wordHistory.clear()
-        deletedNewestFirst.clear()
-        activeDeleted = null
-        replacements.clear()
-        hadRetainedPrefix = false
+        // Only retained taps train normal bias. Deleted taps may train a confirmed replacement.
+        val newest = wordHistory.lastOrNull()
+        if (newest != null && SystemClock.elapsedRealtime() - newest.timestamp <= HISTORY_WINDOW_MS) {
+            confirmStagedCorrection(context)
+            wordHistory.forEach { recordAcceptedTap(context, it) }
+        }
+        cancelCorrectionLearning()
     }
 
     @JvmStatic

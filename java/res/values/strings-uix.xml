@@ -627,8 +627,10 @@
     <string name="prediction_settings_transformer_alpha_notice">Note: Transformer LM is in alpha state</string>
     <!-- When translating this, you can point out the local language specifically, e.g. for Portuguese, "... This has no effect for typing in Portuguese and other languages" -->
     <string name="prediction_settings_transformer_english_notice">These settings are experimental and only relevant for English. These settings have no effect for other languages.</string>
+    <string name="live_word_correction">Correct words while typing</string>
+    <string name="live_word_correction_summary">Show confident corrections before space. Press backspace once to restore your letters.</string>
     <string name="prediction_settings_smart_keyhit_detection">Smart key-hit detection</string>
-    <string name="prediction_settings_smart_keyhit_detection_subtitle">Uses dictionary to determine relevant next keys, and boosts their hit area. Boosting is avoided after a backspace</string>
+    <string name="prediction_settings_smart_keyhit_detection_subtitle">Uses on-device model predictions and learned touch positions to help near key boundaries. Falls back to dictionary hints. Pauses after backspace</string>
     <string name="prediction_settings_word_blacklist">Word Blacklist</string>
     <string name="prediction_settings_word_blacklist_add">Add to blacklist</string>
     <string name="prediction_settings_word_blacklist_none">There are no blacklisted words.</string>
@@ -745,7 +747,7 @@ Default is %1$s</string>
     <string name="power_typing_numeric_swipe">Numbers in swipe typing</string>
     <string name="power_typing_numeric_swipe_subtitle">Allow gestures such as 1st, 2FA, and F1 when a number row is visible</string>
     <string name="power_typing_adaptive_touch">Adaptive touch correction</string>
-    <string name="power_typing_adaptive_touch_subtitle">Learn your local per-key touch bias without uploading typing data</string>
+    <string name="power_typing_adaptive_touch_subtitle">Learn from taps you keep and apply per-key touch shifts locally</string>
     <string name="power_typing_adaptive_correction_learning">Learn from corrected letters</string>
     <string name="power_typing_adaptive_correction_learning_subtitle">Learn one-letter substitutions after you backspace and safely retype part of a word</string>
     <string name="power_typing_adaptive_key_resizing">Adaptive invisible key sizing</string>
@@ -754,7 +756,7 @@ Default is %1$s</string>
     <string name="power_typing_adaptive_key_growth_subtitle">Caps how far a learned touch area may expand without changing its appearance</string>
     <string name="power_typing_adaptive_map">Adaptive touch map</string>
     <string name="power_typing_adaptive_map_samples">%1$d local taps • %2$d confirmed corrections</string>
-    <string name="power_typing_adaptive_map_growth_legend">Shared colored boundaries show area transferred between neighboring keys</string>
+    <string name="power_typing_adaptive_map_growth_legend">QWERTY preview: dots show learned touch centers; outlines show shifted touch areas. Overlapping areas are resolved by tap position and predictions</string>
     <string name="power_typing_adaptive_map_reset">Reset touch calibration</string>
     <string name="power_typing_automatic_backup">Automatic local backups</string>
     <string name="power_typing_automatic_backup_subtitle">Keep five rotating settings backups on this device</string>
