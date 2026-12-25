@@ -988,6 +988,7 @@ val TypingSettingsMenu = UserSettingsMenu(
                     // Screenshot sync is always enabled; permission controls whether
                     // Android lets the watcher see new screenshots.
                     setting.setValue(true)
+                    if (isGranted) XloidClipboardSyncService.start(context)
                 }
 
                 LaunchedEffect(Unit) {

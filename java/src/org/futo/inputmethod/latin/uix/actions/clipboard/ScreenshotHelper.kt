@@ -18,6 +18,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.futo.inputmethod.latin.uix.actions.throwIfDebug
 import org.futo.inputmethod.latin.uix.SettingsKey
@@ -78,6 +80,8 @@ class ScreenshotHelper(
 
     private val contentResolver = context.contentResolver
     private var lastSeenId: Long = -1L
+    // One scan at a time: a single screenshot triggers several change events.
+    private val scanLock = Mutex()
     private var observer: ContentObserver? = null
     private fun registerObserver() {
         lifecycleScope.launch { handleNewScreenshot(dry = true) }
@@ -137,12 +141,23 @@ class ScreenshotHelper(
     }
 
 
+    /** Call after photo access may have been granted; the setting itself does not change then. */
+    fun recheckPermission() {
+        lifecycleScope.launch(Dispatchers.Main) {
+            if(context.getSetting(enabledSetting) && observer == null && hasPermission()) {
+                registerObserver()
+            }
+        }
+    }
+
     fun onDestroy() {
         unregisterObserver()
         settingsObservingJob.cancel()
     }
 
-    internal suspend fun handleNewScreenshot(dry: Boolean = false) = withContext(Dispatchers.IO) {
+    internal suspend fun handleNewScreenshot(dry: Boolean = false) = scanLock.withLock { scanForScreenshots(dry) }
+
+    private suspend fun scanForScreenshots(dry: Boolean) = withContext(Dispatchers.IO) {
         if(!SupportsAddingScreenshots) return@withContext null
         if(!context.getSetting(enabledSetting)) return@withContext null
 
@@ -167,7 +182,7 @@ class ScreenshotHelper(
                 putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, arrayOf(lastSeenId.toString()))
 
                 if(dry) {
-                    putString(ContentResolver.QUERY_ARG_SQL_SORT_ORDER, "${MediaStore.Images.Media.DATE_ADDED} DESC")
+                    putString(ContentResolver.QUERY_ARG_SQL_SORT_ORDER, "${MediaStore.Images.Media._ID} DESC")
 
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                         putInt(ContentResolver.QUERY_ARG_LIMIT, 1)
@@ -175,7 +190,7 @@ class ScreenshotHelper(
                 } else {
                     putString(
                         ContentResolver.QUERY_ARG_SQL_SORT_ORDER,
-                        "${MediaStore.Images.Media.DATE_ADDED} ASC"
+                        "${MediaStore.Images.Media._ID} ASC"
                     )
                 }
             }
@@ -207,6 +222,7 @@ class ScreenshotHelper(
                     }
 
                     lastSeenId = id
+                    if(dry) break
 
                     if(!cursor.moveToNext()) break
                 }

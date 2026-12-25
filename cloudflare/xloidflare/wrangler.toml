@@ -1,7 +1,7 @@
 name = "xloidflare"
 main = "src/index.js"
 compatibility_date = "2026-06-23"
-account_id = "429d20e2971fc2ad19c63b4780c18b3b"
+account_id = "fd6663814f445a8446724391b17aa839"
 
 [[durable_objects.bindings]]
 name = "ROOMS"

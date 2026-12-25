@@ -44,6 +44,7 @@ class XloidClipboardSyncService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        XloidClipboardSync.recheckScreenshotAccess()
         return START_STICKY
     }
 

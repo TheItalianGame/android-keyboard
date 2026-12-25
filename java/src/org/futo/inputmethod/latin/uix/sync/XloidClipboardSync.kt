@@ -4,6 +4,8 @@ import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.os.PersistableBundle
@@ -34,6 +36,7 @@ import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.EOFException
 import java.io.File
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.URI
@@ -92,6 +95,8 @@ object XloidClipboardSync {
     private const val Tag = "XloidClipboardSync"
     private const val MaxTextBytes = 96 * 1024
     private const val MaxImageBytes = 8 * 1024 * 1024
+    private const val MaxSourceImageBytes = 48 * 1024 * 1024
+    private const val PendingSendTtlMs = 2L * 60L * 1000L
     private const val ClipTtlMs = 60L * 1000L
     private const val RecentDigestTtlMs = 2L * 60L * 1000L
     private const val SyncedClipExtra = "org.futo.inputmethod.latin.xloidflare.SYNCED_CLIP"
@@ -104,9 +109,14 @@ object XloidClipboardSync {
     private var started = false
     private var config: SyncConfig? = null
     private var deviceId: String? = null
-    private var websocket: SimpleWebSocket? = null
+    @Volatile private var websocket: SimpleWebSocket? = null
     private var listenerRegistered = false
-    private val recentDigests = mutableMapOf<String, Long>()
+    private val echoGuard = XloidEchoGuard(RecentDigestTtlMs)
+    // One at a time, off the main thread: images are decoded to compare them.
+    private val clipDispatcher = Dispatchers.IO.limitedParallelism(1)
+    private val pendingLock = Any()
+    private var pendingPayload: LocalClipboardPayload? = null
+    private var pendingSince = 0L
     private var sendScope: CoroutineScope? = null
     private var screenshotHelper: ScreenshotHelper? = null
 
@@ -117,20 +127,16 @@ object XloidClipboardSync {
         val activeConfig = config ?: return@OnPrimaryClipChangedListener
         if (!activeConfig.isUsable) return@OnPrimaryClipChangedListener
 
-        val context = appContext
-        val payload = try {
-            readLocalClipboard(context) ?: return@OnPrimaryClipChangedListener
-        } catch (e: Exception) {
-            Log.w(Tag, "Failed reading local clipboard", e)
-            return@OnPrimaryClipChangedListener
-        }
+        sendScope?.launch(clipDispatcher) {
+            val payload = try {
+                readLocalClipboard(appContext) ?: return@launch
+            } catch (e: Exception) {
+                Log.w(Tag, "Failed reading local clipboard", e)
+                return@launch
+            }
 
-        if (shouldIgnoreDigest(payload.digest)) {
-            return@OnPrimaryClipChangedListener
+            if (echoGuard.trySend(payload.digest)) sendPayload(activeConfig, payload)
         }
-
-        rememberDigest(payload.digest)
-        sendPayload(activeConfig, payload)
     }
 
     private val screenshotListener = object : ScreenshotListener {
@@ -146,25 +152,34 @@ object XloidClipboardSync {
                 }
             }
 
-            sendScope?.launch(Dispatchers.IO) {
-                val payload = try {
-                    readImageUriPayload(appContext, mime, uri, SourceScreenshot) ?: return@launch
-                } catch (e: Exception) {
-                    Log.w(Tag, "Failed reading screenshot", e)
-                    return@launch
-                }
-
-                if (shouldIgnoreDigest(payload.digest)) return@launch
-
-                rememberDigest(payload.digest)
+            sendScope?.launch(clipDispatcher) {
+                val payload = readScreenshot(mime, uri) ?: return@launch
                 val activeConfig = config
-                if (activeConfig?.isUsable == true) {
+                if (activeConfig?.isUsable == true && echoGuard.trySend(payload.digest)) {
                     sendPayload(activeConfig, payload)
                 }
             }
         }
 
         override fun onScreenshotChange(uri: Uri, checkTrashed: suspend () -> Boolean) = Unit
+    }
+
+    /** Some phones announce a screenshot before its file can be read, so try a few times. */
+    private suspend fun readScreenshot(mime: String, uri: Uri): LocalClipboardPayload? {
+        repeat(4) { attempt ->
+            try {
+                readImageUriPayload(appContext, mime, uri, SourceScreenshot)?.let { return it }
+            } catch (e: Exception) {
+                Log.w(Tag, "Failed reading screenshot, attempt ${attempt + 1}", e)
+            }
+            delay(400L * (attempt + 1))
+        }
+        return null
+    }
+
+    /** Starts the screenshot watcher if photo access was granted after sync had started. */
+    fun recheckScreenshotAccess() {
+        screenshotHelper?.recheckPermission()
     }
 
     fun start(context: Context, scope: CoroutineScope) {
@@ -234,6 +249,7 @@ object XloidClipboardSync {
                     authorization = "Bearer ${activeConfig.relayToken}"
                 )
                 websocket = socket
+                flushPending(activeConfig)
                 socket.readLoop { message ->
                     handleRemoteMessage(activeConfig, message)
                 }
@@ -253,14 +269,28 @@ object XloidClipboardSync {
     }
 
     private fun sendPayload(activeConfig: SyncConfig, payload: LocalClipboardPayload) {
-        val socket = websocket ?: return
         sendScope?.launch(Dispatchers.IO) {
             try {
+                val socket = websocket ?: throw IOException("Relay is not connected")
                 socket.sendText(buildClipPacket(activeConfig, payload))
             } catch (e: Exception) {
-                Log.w(Tag, "Failed sending clipboard packet", e)
+                Log.w(Tag, "Failed sending clipboard packet, keeping it for the next connection", e)
+                synchronized(pendingLock) {
+                    pendingPayload = payload
+                    pendingSince = System.currentTimeMillis()
+                }
             }
         }
+    }
+
+    /** Sends the latest clip that was copied while the relay was disconnected. */
+    private fun flushPending(activeConfig: SyncConfig) {
+        val payload = synchronized(pendingLock) {
+            pendingPayload
+                .takeIf { System.currentTimeMillis() - pendingSince < PendingSendTtlMs }
+                .also { pendingPayload = null }
+        } ?: return
+        sendPayload(activeConfig, payload)
     }
 
     private fun roomUrl(config: SyncConfig): String {
@@ -282,7 +312,7 @@ object XloidClipboardSync {
     }
 
     fun markLocalTextApplied(text: String) {
-        rememberDigest(digest("text/plain", text.toByteArray(Charsets.UTF_8)))
+        echoGuard.markSent(digest("text/plain", text.toByteArray(Charsets.UTF_8)))
     }
 
     private fun readLocalClipboard(context: Context): LocalClipboardPayload? {
@@ -323,11 +353,34 @@ object XloidClipboardSync {
         if (normalizedMime !in ImageMimeTypes) return null
 
         val bytes = context.contentResolver.openInputStream(uri)?.use {
-            it.readLimited(MaxImageBytes)
+            it.readLimited(MaxSourceImageBytes)
         } ?: return null
         if (bytes.isEmpty()) return null
 
-        return LocalClipboardPayload(normalizedMime, bytes, digest(normalizedMime, bytes), source)
+        val digest = digest(normalizedMime, bytes)
+        if (bytes.size <= MaxImageBytes) {
+            return LocalClipboardPayload(normalizedMime, bytes, digest, source)
+        }
+
+        val smaller = compressToLimit(bytes) ?: return null
+        return LocalClipboardPayload("image/jpeg", smaller, digest, source)
+    }
+
+    /** Large screenshots do not fit the relay limit as PNG; send them as JPEG instead. */
+    private fun compressToLimit(bytes: ByteArray): ByteArray? {
+        for ((sample, quality) in listOf(1 to 92, 1 to 80, 2 to 85, 4 to 85)) {
+            val options = BitmapFactory.Options().apply { inSampleSize = sample }
+            val bitmap = try {
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+            } catch (_: OutOfMemoryError) {
+                null
+            } ?: continue
+            val out = ByteArrayOutputStream()
+            bitmap.compress(Bitmap.CompressFormat.JPEG, quality, out)
+            bitmap.recycle()
+            if (out.size() <= MaxImageBytes) return out.toByteArray()
+        }
+        return null
     }
 
     private fun isSyncedClip(description: ClipDescription): Boolean {
@@ -414,24 +467,27 @@ object XloidClipboardSync {
         val mime = normalizeMime(json.optString("mime"))
         if (mime != "text/plain" && mime !in ImageMimeTypes) return
 
-        val nonce = Base64.decode(json.optString("nonce"), Base64.DEFAULT)
-        val encrypted = Base64.decode(json.optString("ciphertext"), Base64.DEFAULT)
         val plaintext = try {
+            val nonce = Base64.decode(json.optString("nonce"), Base64.DEFAULT)
+            val encrypted = Base64.decode(json.optString("ciphertext"), Base64.DEFAULT)
             decrypt(config, nonce, encrypted)
         } catch (e: Exception) {
             Log.w(Tag, "Failed decrypting remote clipboard packet", e)
             return
         }
 
-        val digest = digest(mime, plaintext)
-        withContext(Dispatchers.Main) {
-            applyRemoteClipboard(mime, plaintext, digest, json.optString("clipId"))
+        if (!echoGuard.tryApply(digest(mime, plaintext))) return
+        try {
+            withContext(Dispatchers.Main) {
+                applyRemoteClipboard(mime, plaintext, json.optString("clipId"))
+            }
+        } catch (e: RuntimeException) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            Log.w(Tag, "Failed applying remote clipboard packet", e)
         }
     }
 
-    private fun applyRemoteClipboard(mime: String, bytes: ByteArray, digest: String, clipId: String) {
-        rememberDigest(digest)
-
+    private fun applyRemoteClipboard(mime: String, bytes: ByteArray, clipId: String) {
         if (mime == "text/plain") {
             clipboardManager.setPrimaryClip(syncedTextClip(bytes.toString(Charsets.UTF_8)))
             return
@@ -512,31 +568,50 @@ object XloidClipboardSync {
         return cipher.doFinal(ciphertext)
     }
 
+    /**
+     * Identifies a clip by what it shows, not by its exact bytes: clipboard bridges such as
+     * Remote Desktop re-encode images and change line endings.
+     */
     private fun digest(mime: String, bytes: ByteArray): String {
         val md = MessageDigest.getInstance("SHA-256")
-        md.update(mime.toByteArray(Charsets.UTF_8))
-        md.update(0)
-        md.update(bytes)
+        if (mime == "text/plain") {
+            val text = XloidEchoGuard.normalizeText(bytes.toString(Charsets.UTF_8))
+            md.update("text\u0000".toByteArray(Charsets.UTF_8))
+            md.update(text.toByteArray(Charsets.UTF_8))
+        } else if (!updateWithPixels(md, bytes)) {
+            md.reset()
+            md.update(mime.toByteArray(Charsets.UTF_8))
+            md.update(0)
+            md.update(bytes)
+        }
         return md.digest().joinToString("") { "%02x".format(it) }
     }
 
-    private fun rememberDigest(digest: String) {
-        synchronized(recentDigests) {
-            pruneRecentDigestsLocked()
-            recentDigests[digest] = System.currentTimeMillis() + RecentDigestTtlMs
-        }
-    }
+    private fun updateWithPixels(md: MessageDigest, bytes: ByteArray): Boolean {
+        val bitmap = try {
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+        } catch (_: OutOfMemoryError) {
+            null
+        } ?: return false
 
-    private fun shouldIgnoreDigest(digest: String): Boolean {
-        synchronized(recentDigests) {
-            pruneRecentDigestsLocked()
-            return recentDigests.containsKey(digest)
+        try {
+            md.update("image\u0000${bitmap.width}x${bitmap.height}\u0000".toByteArray(Charsets.UTF_8))
+            val pixels = IntArray(bitmap.width)
+            val row = ByteArray(bitmap.width * 3)
+            for (y in 0 until bitmap.height) {
+                bitmap.getPixels(pixels, 0, bitmap.width, 0, y, bitmap.width, 1)
+                var out = 0
+                for (pixel in pixels) {
+                    row[out++] = pixel.toByte()
+                    row[out++] = (pixel shr 8).toByte()
+                    row[out++] = (pixel shr 16).toByte()
+                }
+                md.update(row)
+            }
+            return true
+        } finally {
+            bitmap.recycle()
         }
-    }
-
-    private fun pruneRecentDigestsLocked() {
-        val now = System.currentTimeMillis()
-        recentDigests.entries.removeIf { it.value <= now }
     }
 }
 
@@ -549,6 +624,10 @@ private class SimpleWebSocket private constructor(
     @Volatile private var closed = false
 
     companion object {
+        private const val PingEveryNanos = 25_000_000_000L
+        private const val DeadAfterNanos = 70_000_000_000L
+        private const val MaxMessageBytes = 13 * 1024 * 1024
+
         fun connect(url: String, authorization: String): SimpleWebSocket {
             val uri = URI(url)
             require(uri.scheme == "wss") { "Only wss:// sync relay URLs are supported" }
@@ -607,15 +686,41 @@ private class SimpleWebSocket private constructor(
     }
 
     suspend fun readLoop(onText: suspend (String) -> Unit) {
+        var lastReceived = System.nanoTime()
+        var lastPing = lastReceived
+        val fragments = ByteArrayOutputStream()
+
         while (!closed && currentCoroutineContext().isActive) {
-            val frame = try {
-                readFrame() ?: break
+            // Only waiting for a frame to begin may time out and start over.
+            val first = try {
+                input.read()
             } catch (_: SocketTimeoutException) {
+                // Without this, a connection lost to sleep or a network change looks alive
+                // and everything copied meanwhile is lost.
+                val now = System.nanoTime()
+                if (now - lastReceived > DeadAfterNanos) throw IOException("Relay stopped answering")
+                if (now - lastPing > PingEveryNanos) {
+                    lastPing = now
+                    sendText("{\"kind\":\"ping\"}")
+                }
                 continue
             }
+            if (first < 0) break
+            val frame = readFrame(first)
+            lastReceived = System.nanoTime()
 
             when (frame.opcode) {
-                0x1 -> onText(frame.payload.toString(Charsets.UTF_8))
+                0x0, 0x1 -> {
+                    if (fragments.size() + frame.payload.size > MaxMessageBytes) {
+                        throw IOException("Relay message too large")
+                    }
+                    fragments.write(frame.payload)
+                    if (frame.final) {
+                        val text = fragments.toString("UTF-8")
+                        fragments.reset()
+                        onText(text)
+                    }
+                }
                 0x8 -> break
                 0x9 -> sendFrame(0xA, frame.payload)
             }
@@ -638,13 +743,10 @@ private class SimpleWebSocket private constructor(
         }
     }
 
-    private data class Frame(val opcode: Int, val payload: ByteArray)
+    private class Frame(val final: Boolean, val opcode: Int, val payload: ByteArray)
 
-    private fun readFrame(): Frame? {
-        val first = input.read()
-        if (first < 0) return null
-        val second = input.read()
-        if (second < 0) return null
+    private fun readFrame(first: Int): Frame {
+        val second = readByte()
 
         val opcode = first and 0x0F
         var length = (second and 0x7F).toLong()
@@ -659,32 +761,42 @@ private class SimpleWebSocket private constructor(
 
         val masked = (second and 0x80) != 0
         val mask = if (masked) ByteArray(4) { readByte().toByte() } else null
-        if (length > Int.MAX_VALUE) throw IllegalStateException("Frame too large")
+        if (length < 0 || length > MaxMessageBytes) throw IOException("Frame too large")
 
         val payload = ByteArray(length.toInt())
         var offset = 0
         while (offset < payload.size) {
-            val read = input.read(payload, offset, payload.size - offset)
-            if (read < 0) throw EOFException("Unexpected EOF in WebSocket frame")
-            offset += read
+            offset += readRetrying { input.read(payload, offset, payload.size - offset) }
         }
 
         if (mask != null) {
             payload.indices.forEach { payload[it] = (payload[it].toInt() xor mask[it % 4].toInt()).toByte() }
         }
 
-        return Frame(opcode, payload)
+        return Frame((first and 0x80) != 0, opcode, payload)
     }
 
     private fun readByte(): Int {
-        val value = input.read()
-        if (value < 0) throw EOFException("Unexpected EOF in WebSocket frame")
-        return value and 0xFF
+        return readRetrying { input.read() } and 0xFF
+    }
+
+    /** A pause in the middle of a frame must not lose our place in the stream. */
+    private inline fun readRetrying(read: () -> Int): Int {
+        var timeouts = 0
+        while (true) {
+            try {
+                val value = read()
+                if (value < 0) throw EOFException("Unexpected EOF in WebSocket frame")
+                return value
+            } catch (e: SocketTimeoutException) {
+                if (++timeouts >= 6) throw e
+            }
+        }
     }
 
     private fun sendFrame(opcode: Int, payload: ByteArray) {
         synchronized(writeLock) {
-            if (closed && opcode != 0x8) return
+            if (closed && opcode != 0x8) throw IOException("WebSocket is closed")
 
             val header = ByteArrayOutputStream()
             header.write(0x80 or opcode)

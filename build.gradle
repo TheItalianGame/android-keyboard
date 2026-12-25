@@ -202,7 +202,7 @@ android {
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables.useSupportLibrary = false
 
-        buildConfigField "String", "XLOIDFLARE_DEFAULT_ROOM_URL", javaStringLiteral("wss://xloidflare.talesfromanother.workers.dev/room")
+        buildConfigField "String", "XLOIDFLARE_DEFAULT_ROOM_URL", javaStringLiteral("wss://xloidflare.eli-d66.workers.dev/room")
         buildConfigField "String", "XLOIDFLARE_DEFAULT_PAIR_ID", javaStringLiteral("personal_devices")
         buildConfigField "String", "XLOIDFLARE_RELAY_TOKEN", javaStringLiteral(xloidRelayToken)
     }

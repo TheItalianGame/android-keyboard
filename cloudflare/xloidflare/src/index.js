@@ -167,7 +167,7 @@ async function presignR2UploadPartUrl(env, key, uploadId, partNumber) {
     throw new Error("R2 S3 credentials are not configured");
   }
 
-  const accountId = env.R2_ACCOUNT_ID || "429d20e2971fc2ad19c63b4780c18b3b";
+  const accountId = env.R2_ACCOUNT_ID || "fd6663814f445a8446724391b17aa839";
   const region = "auto";
   const service = "s3";
   const now = new Date();
